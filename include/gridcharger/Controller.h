@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <TaskSchedulerDeclarations.h>
 #include <gridcharger/Provider.h>
 
@@ -21,11 +22,26 @@ public:
     T* getProvider() const;
 
 private:
-    void loop() const;
+    void loop();
+    void powerControlLoop();
+    float getPermissiblePower() const;
 
     Task _loopTask;
     mutable std::mutex _mutex;
     std::unique_ptr<Provider> _upProvider = nullptr;
+
+    enum class EmergencyCharging { Inactive, Active, Stopping };
+    EmergencyCharging _emergencyCharging = EmergencyCharging::Inactive;
+    std::optional<uint32_t> _oLastEmergencyUpdateMillis;
+
+    // automatic power control stays enabled while this counter is above zero.
+    // it is decremented while the charger cannot draw its minimum power, as
+    // this indicates a full battery, and reset once the voltage dropped.
+    uint8_t _autoPowerEnabledCounter = 0;
+
+    uint32_t _lastPowerMeterUpdateMillis = 0;
+    uint32_t _autoPowerBlockedSinceMillis = 0;
+    uint32_t _autoPowerBlockedForMillis = 0;
 };
 
 } // namespace GridChargers

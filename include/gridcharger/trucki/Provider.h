@@ -16,16 +16,20 @@ public:
     void loop() final;
     std::shared_ptr<::GridChargers::Stats> getStats() const final { return _stats; }
 
-    bool getAutoPowerStatus() const final {
-        // the Trucki stops charging by itself if it does not receive setpoints
-        // for 10 seconds, and control decisions rely on HTTP-polled values, so
-        // outdated values must not report it as active.
-        if (isDataOutdated()) { return false; }
+    bool isDataValid() const final;
+    std::optional<float> getPower() const final;
+    float getMinPower() const final { return _dataCurrent.get<DataPointLabel::MinAcPower>().value_or(0); }
+    float getMaxPower() const final;
+    std::optional<float> getOutputCurrent() const final { return _dataCurrent.get<DataPointLabel::DcCurrent>(); }
+    float convertCurrentToPower(float current) const final;
 
-        return _requestedPowerAc > 0
-            || _dataCurrent.get<DataPointLabel::AcPowerSetpoint>().value_or(0) > 0.0f
-            || _dataCurrent.get<DataPointLabel::DcPower>().value_or(0) > 0.0f;
-    }
+    // the Trucki decides by itself when the battery is full (see getMaxPower())
+    bool isAutoPowerResumable() const final { return true; }
+
+    uint32_t getSettleMillis() const final { return 4 * DATA_POLLING_INTERVAL_MS; }
+
+protected:
+    void applyTargetPower(float power) final { _requestedPowerAc = power; }
 
 private:
     template<DataPointLabel L>
@@ -80,8 +84,6 @@ private:
         _dataCurrent.add<L>(*value);
     }
 
-    void powerControlLoop();
-
     static void dataPollingLoopHelper(void* context);
     void dataPollingLoop();
     void pollData();
@@ -101,14 +103,6 @@ private:
     static constexpr uint32_t DATA_MAX_AGE_MS = 30 * 1000;
     static constexpr uint32_t SETPOINT_TIMEOUT_MS = 10 * 1000; // the Trucki stops charging without setpoints
 
-    // compare elapsed times only, absolute deadlines break when millis() wraps around
-    void blockAutoMode(uint32_t duration) {
-        _autoModeBlockedSinceMillis = millis();
-        _autoModeBlockedForMillis = duration;
-    }
-    bool isAutoModeBlocked() const { return millis() - _autoModeBlockedSinceMillis < _autoModeBlockedForMillis; }
-
-    void setRequestedPowerAc(float power);
     float _requestedPowerAc = 0;
 
     void sendControlCommandRequest();
@@ -120,17 +114,12 @@ private:
 
     DataPointContainer _dataCurrent;
 
-    uint32_t _lastPowerMeterUpdateReceivedMillis = 0; // Timestamp of last seen power meter value
-    uint32_t _autoModeBlockedSinceMillis = 0;     // Timestamp since when auto mode is blocked
-    uint32_t _autoModeBlockedForMillis = 0;       // Duration for which auto mode is blocked
-
     // battery/grid state reported via UDP (Trucki firmware >= 1.09), -1 if unknown
     static constexpr int BATTERY_GRID_STATE_VBAT_FULL = 2;
     static constexpr int BATTERY_GRID_STATE_VGRID_LOW_DELAYED = 4;
     static constexpr int BATTERY_GRID_STATE_VGRID_LOW = 5;
     int _batteryGridState = -1;
     uint32_t _lastBatteryGridStateMillis = 0;
-    bool _batteryEmergencyCharging = false;
 };
 
 } // namespace GridChargers::Trucki

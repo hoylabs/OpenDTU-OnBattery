@@ -30,7 +30,18 @@ public:
     void loop() final;
 
     std::shared_ptr<::GridChargers::Stats> getStats() const final { return _stats; }
-    bool getAutoPowerStatus() const final { return _autoPowerEnabled; };
+
+    bool isAutoPowerAllowed() const final { return _mode == HUAWEI_MODE_AUTO_INT; }
+    bool isDataValid() const final;
+    std::optional<float> getPower() const final { return _dataPoints.get<DataPointLabel::OutputPower>(); }
+    float getMinPower() const final;
+    float getMaxPower() const final;
+    float convertGridPowerDelta(float gridPowerDelta) const final;
+    std::optional<float> getOutputCurrent() const final { return _dataPoints.get<DataPointLabel::OutputCurrent>(); }
+    float convertCurrentToPower(float current) const final;
+    bool isAutoPowerResumable() const final;
+    void setEmergencyCharging(bool active) final;
+    uint32_t getSettleMillis() const final { return 2 * HardwareInterface::DataRequestIntervalMillis; }
 
     void setProduction(bool enable);
     void setParameter(float val, HardwareInterface::Setting setting);
@@ -48,6 +59,9 @@ public:
     static constexpr float MIN_INPUT_CURRENT_LIMIT = 0.0f;
     static constexpr float MAX_INPUT_CURRENT_LIMIT = 40.0f;
 
+protected:
+    void applyTargetPower(float power) final;
+
 private:
     void _setParameter(float val, HardwareInterface::Setting setting, bool pollFeedback = false);
     void _setProduction(bool enable) const;
@@ -63,32 +77,18 @@ private:
     void disableOutput();
     gpio_num_t _huaweiPower;
 
-    Task _loopTask;
     std::unique_ptr<HardwareInterface> _upHardwareInterface;
 
     std::mutex _mutex;
     std::optional<bool> _oOutputEnabled;
     uint8_t _mode = HUAWEI_MODE_AUTO_EXT;
+    bool _emergencyCharging = false;
 
     DataPointContainer _dataPoints;
     std::shared_ptr<Stats> _stats = std::make_shared<Stats>();
 
     uint32_t _outputCurrentOnSinceMillis = 0;     // Timestamp since when the PSU was idle at zero amps
     std::optional<uint32_t> _oLastAutoModePeriodicIntMillis; // When the output voltage was last set in automatic mode
-    uint32_t _lastPowerMeterUpdateReceivedMillis = 0; // Timestamp of last seen power meter value
-    uint32_t _autoModeBlockedSinceMillis = 0;     // Timestamp since when auto mode is blocked
-    uint32_t _autoModeBlockedForMillis = 0;       // Duration for which auto mode is blocked
-
-    // compare elapsed times only, absolute deadlines break when millis() wraps around
-    void blockAutoMode(uint32_t duration) {
-        _autoModeBlockedSinceMillis = millis();
-        _autoModeBlockedForMillis = duration;
-    }
-    bool isAutoModeBlocked() const { return millis() - _autoModeBlockedSinceMillis < _autoModeBlockedForMillis; }
-
-    uint8_t _autoPowerEnabledCounter = 0;
-    bool _autoPowerEnabled = false;
-    bool _batteryEmergencyCharging = false;
 
     enum class Topic : unsigned {
         LimitOnlineVoltage,

@@ -4,6 +4,9 @@
 #include <gridcharger/DummyStats.h>
 #include <gridcharger/huawei/Provider.h>
 #include <gridcharger/trucki/Provider.h>
+#include <battery/Controller.h>
+#include <powermeter/Controller.h>
+#include <PowerLimiter.h>
 #include <Configuration.h>
 #include <MqttSettings.h>
 #include <LogHelper.h>
@@ -35,6 +38,11 @@ void Controller::updateSettings()
         _upProvider = nullptr;
     }
 
+    _emergencyCharging = EmergencyCharging::Inactive;
+    _autoPowerEnabledCounter = 0;
+    _lastPowerMeterUpdateMillis = 0;
+    _autoPowerBlockedForMillis = 0;
+
     auto const& config = Configuration.get();
     if (!config.GridCharger.Enabled) { return; }
 
@@ -53,7 +61,7 @@ void Controller::updateSettings()
     if (!_upProvider->init()) { _upProvider = nullptr; }
 }
 
-void Controller::loop() const
+void Controller::loop()
 {
     std::lock_guard<std::mutex> lock(_mutex);
 
@@ -61,7 +69,174 @@ void Controller::loop() const
 
     _upProvider->loop();
 
+    powerControlLoop();
+
     _upProvider->getStats()->mqttLoop();
+}
+
+void Controller::powerControlLoop()
+{
+    auto const& config = Configuration.get();
+    auto& provider = *_upProvider;
+
+    auto blockAutoPower = [this](uint32_t millis_) {
+        _autoPowerBlockedSinceMillis = millis();
+        _autoPowerBlockedForMillis = millis_;
+    };
+
+    // ***********************
+    // Emergency charge
+    // ***********************
+    bool chargingRequested = config.GridCharger.EmergencyChargeEnabled
+        && Battery.getStats()->getImmediateChargingRequest();
+
+    // a request that returns while we are still ramping down restarts emergency charging
+    if (_emergencyCharging != EmergencyCharging::Active && chargingRequested) {
+        if (!provider.isDataValid()) {
+            // TODO(schlimmchen): if this situation actually occurs, this message
+            // will be printed with high frequency for a prolonged time. how can
+            // we deal with that?
+            DTU_LOGW("Cannot perform emergency charging while critical charger values are unknown");
+            return;
+        }
+
+        DTU_LOGI("Emergency charge requested");
+        _emergencyCharging = EmergencyCharging::Active;
+        provider.setEmergencyCharging(true);
+        _oLastEmergencyUpdateMillis = std::nullopt;
+    }
+
+    if (_emergencyCharging == EmergencyCharging::Active && chargingRequested) {
+        // Do not let automatic power control override the emergency setpoint.
+        // The charge current limit and the charging current of other sources
+        // change over time, so the setpoint is updated periodically.
+        if (_oLastEmergencyUpdateMillis && millis() - *_oLastEmergencyUpdateMillis < provider.getSettleMillis()) {
+            return;
+        }
+        _oLastEmergencyUpdateMillis = millis();
+
+        float power = std::max(0.0f, std::min(provider.getMaxPower(), getPermissiblePower()));
+        DTU_LOGD("Emergency charge with %.0f W (max %.0f W)", power, provider.getMaxPower());
+        provider.setTargetPower(power);
+        return;
+    }
+
+    if (_emergencyCharging != EmergencyCharging::Inactive) {
+        // Battery request has changed. Set power to 0, wait for the charger to respond and then clear state
+        // TODO(schlimmchen): this is repeated very often for up to (polling interval) seconds. maybe
+        // trigger sending request for data immediately? otherwise implement a backoff instead.
+        _emergencyCharging = EmergencyCharging::Stopping;
+        provider.setTargetPower(0);
+        if (provider.getOutputCurrent().value_or(0) < 1) {
+            DTU_LOGI("Emergency charge finished");
+            _emergencyCharging = EmergencyCharging::Inactive;
+            provider.setEmergencyCharging(false);
+        }
+        return;
+    }
+
+    // ***********************
+    // Automatic power control
+    // ***********************
+    if (!config.GridCharger.AutoPowerEnabled || !provider.isAutoPowerAllowed()) {
+        // the charger is controlled otherwise, do not report a stale target
+        if (provider.getTargetPower() > 0) { provider.setTargetPower(0); }
+        return;
+    }
+
+    // check the data before the stabilization delay below, so a request
+    // based on outdated values is reset immediately.
+    if (!provider.isDataValid()) {
+        if (provider.getTargetPower() > 0) { provider.setTargetPower(0); }
+        if (millis() - _autoPowerBlockedSinceMillis < _autoPowerBlockedForMillis) { return; }
+        DTU_LOGW("Cannot perform auto power control while critical charger values are unknown or outdated");
+        blockAutoPower(1000);
+        return;
+    }
+
+    // We may have set a value recently and still wait for output stabilization
+    if (millis() - _autoPowerBlockedSinceMillis < _autoPowerBlockedForMillis) { return; }
+
+    if (PowerLimiter.isGovernedBatteryPoweredInverterProducing()) {
+        if (provider.getTargetPower() > 0) { DTU_LOGI("Inverter is active, disable charger"); }
+        provider.setTargetPower(0);
+        // Don't run auto mode for a second now. Otherwise we may send too much over the CAN bus
+        blockAutoPower(1000);
+        return;
+    }
+
+    if (provider.isAutoPowerResumable()) {
+        _autoPowerEnabledCounter = 10;
+    }
+
+    // only act on new power meter values while enabled
+    // compare for equality only, as the timestamp wraps around after 49.7 days
+    if (PowerMeter.getLastUpdate() == _lastPowerMeterUpdateMillis || _autoPowerEnabledCounter == 0) {
+        return;
+    }
+    _lastPowerMeterUpdateMillis = PowerMeter.getLastUpdate();
+
+    // grid power diff will be (close to) zero if the power meter value
+    // reads what the user specified as the target power consumption.
+    float gridPowerDiff = config.GridCharger.AutoPowerTargetPowerConsumption - round(PowerMeter.getPowerTotal());
+
+    // target power is the current power adjusted for the difference to the desired grid power
+    float power = *provider.getPower();
+    float newTargetPower = power + provider.convertGridPowerDelta(gridPowerDiff);
+
+    DTU_LOGD("grid diff: %.0f W, current power: %.1f W, new target: %.0f W",
+            gridPowerDiff, power, newTargetPower);
+
+    // Check whether the battery SoC limit setting is enabled
+    if (config.Battery.Enabled && config.GridCharger.AutoPowerBatterySoCLimitsEnabled) {
+        uint8_t batterySoC = Battery.getStats()->getSoC();
+        // Sets power limit to 0 if the BMS reported SoC reaches or exceeds the user configured value
+        if (batterySoC >= config.GridCharger.AutoPowerStopBatterySoCThreshold) {
+            newTargetPower = 0;
+            DTU_LOGD("Current battery SoC %i reached stop threshold %i, so new target is 0 W",
+                    batterySoC, config.GridCharger.AutoPowerStopBatterySoCThreshold);
+        }
+    }
+
+    float maxPower = provider.getMaxPower();
+    if (newTargetPower < provider.getMinPower() || maxPower <= 0) {
+        // requested power is below minimum or the charger refuses to charge
+        provider.setTargetPower(0);
+        return;
+    }
+
+    // Check if the power has dropped below the lower limit (i.e. the battery is full)
+    // and if the charger should be turned off. Also we use a simple counter mechanism here to be able
+    // to ramp up from zero power when starting up
+    if (power < provider.getMinPower()) {
+        if (--_autoPowerEnabledCounter == 0) {
+            DTU_LOGI("Power and voltage limit reached. Disabling automatic power control.");
+            provider.setTargetPower(0);
+            return;
+        }
+    } else {
+        _autoPowerEnabledCounter = 10;
+    }
+
+    newTargetPower = std::min(newTargetPower, maxPower);
+
+    float permissiblePower = getPermissiblePower();
+    DTU_LOGD("Setting power to %.0f W. This is the lower value of "
+            "calculated %.0f W and BMS permissible %.0f W",
+            std::min(newTargetPower, permissiblePower), newTargetPower, permissiblePower);
+
+    provider.setTargetPower(std::max(0.0f, std::min(newTargetPower, permissiblePower)));
+
+    // Don't run auto mode some time to allow for output stabilization after issuing a new value
+    blockAutoPower(provider.getSettleMillis());
+}
+
+float Controller::getPermissiblePower() const
+{
+    // battery current limit - current from other sources, e.g. Victron MPPT charger
+    float outputCurrent = _upProvider->getOutputCurrent().value_or(0);
+    float permissibleCurrent = Battery.getChargeCurrentLimit() - (Battery.getStats()->getChargeCurrent() - outputCurrent);
+    return _upProvider->convertCurrentToPower(std::max(0.0f, permissibleCurrent));
 }
 
 template<typename T>
@@ -78,7 +253,7 @@ bool Controller::getAutoPowerStatus() const
 
     if (!_upProvider) { return false; }
 
-    return _upProvider->getAutoPowerStatus();
+    return _upProvider->getTargetPower() > 0;
 }
 
 std::shared_ptr<Stats const> Controller::getStats() const
