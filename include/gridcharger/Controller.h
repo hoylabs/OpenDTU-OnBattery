@@ -42,6 +42,8 @@ private:
     uint32_t _lastPowerMeterUpdateMillis = 0;
     uint32_t _autoPowerBlockedSinceMillis = 0;
     uint32_t _autoPowerBlockedForMillis = 0;
+    uint32_t _lastChargeCurrentLimitingMillis = 0;
+    static constexpr uint32_t ChargeCurrentLimitingIntervalMillis = 5000;
 };
 
 } // namespace GridChargers

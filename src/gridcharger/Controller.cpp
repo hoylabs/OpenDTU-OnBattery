@@ -84,6 +84,28 @@ void Controller::powerControlLoop()
         _autoPowerBlockedForMillis = millis_;
     };
 
+    // the battery may accept less at any time, e.g., if other sources (solar
+    // chargers) charge it more. new (higher) targets wait for the output to
+    // settle, but if the battery current exceeds its limit, the target is
+    // lowered by the excess immediately. only the battery current is used
+    // here: the charger's output current is polled less often, it lags behind
+    // while the charger ramps up. waiting for the charger to react before
+    // lowering again avoids lowering by the same excess twice.
+    auto limitToBatteryChargeCurrent = [this, &provider]() {
+        float excessCurrent = Battery.getStats()->getChargeCurrent() - Battery.getChargeCurrentLimit();
+        if (excessCurrent < 0.5f) { return; }
+        if (millis() - _lastChargeCurrentLimitingMillis < ChargeCurrentLimitingIntervalMillis) { return; }
+        _lastChargeCurrentLimitingMillis = millis();
+
+        float targetPower = provider.getTargetPower();
+        if (targetPower <= 0) { return; }
+
+        float newTargetPower = std::max(0.0f, targetPower - provider.convertCurrentToPower(excessCurrent));
+        DTU_LOGD("Battery current exceeds its limit by %.1f A, lowering power to %.0f W",
+                excessCurrent, newTargetPower);
+        provider.setTargetPower(newTargetPower);
+    };
+
     // ***********************
     // Emergency charge
     // ***********************
@@ -111,6 +133,7 @@ void Controller::powerControlLoop()
         // The charge current limit and the charging current of other sources
         // change over time, so the setpoint is updated periodically.
         if (_oLastEmergencyUpdateMillis && millis() - *_oLastEmergencyUpdateMillis < provider.getSettleMillis()) {
+            limitToBatteryChargeCurrent();
             return;
         }
         _oLastEmergencyUpdateMillis = millis();
@@ -153,6 +176,8 @@ void Controller::powerControlLoop()
         blockAutoPower(1000);
         return;
     }
+
+    limitToBatteryChargeCurrent();
 
     // We may have set a value recently and still wait for output stabilization
     if (millis() - _autoPowerBlockedSinceMillis < _autoPowerBlockedForMillis) { return; }
@@ -233,9 +258,15 @@ void Controller::powerControlLoop()
 
 float Controller::getPermissiblePower() const
 {
-    // battery current limit - current from other sources, e.g. Victron MPPT charger
+    // battery current limit - current from other sources, e.g. Victron MPPT charger.
+    // the charger's output current is polled less often than the battery
+    // current. while the charger ramps down, the difference can be negative,
+    // which would permit more than the battery limit. other sources do not
+    // discharge the battery while the charger is active, as the DPL blocks
+    // battery-powered inverters then.
     float outputCurrent = _upProvider->getOutputCurrent().value_or(0);
-    float permissibleCurrent = Battery.getChargeCurrentLimit() - (Battery.getStats()->getChargeCurrent() - outputCurrent);
+    float otherCurrent = std::max(0.0f, Battery.getStats()->getChargeCurrent() - outputCurrent);
+    float permissibleCurrent = Battery.getChargeCurrentLimit() - otherCurrent;
     return _upProvider->convertCurrentToPower(std::max(0.0f, permissibleCurrent));
 }
 
