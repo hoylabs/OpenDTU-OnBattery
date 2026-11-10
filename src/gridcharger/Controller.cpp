@@ -129,6 +129,17 @@ void Controller::powerControlLoop()
     }
 
     if (_emergencyCharging == EmergencyCharging::Active && chargingRequested) {
+        if (!provider.isDataValid()) {
+            // the charger cannot be controlled based on outdated values.
+            // recalculate the setpoint as soon as they are valid again.
+            if (provider.getTargetPower() > 0) {
+                DTU_LOGW("Pausing emergency charging while critical charger values are outdated");
+                provider.setTargetPower(0);
+            }
+            _oLastEmergencyUpdateMillis = std::nullopt;
+            return;
+        }
+
         // Do not let automatic power control override the emergency setpoint.
         // The charge current limit and the charging current of other sources
         // change over time, so the setpoint is updated periodically.
@@ -150,7 +161,9 @@ void Controller::powerControlLoop()
         // trigger sending request for data immediately? otherwise implement a backoff instead.
         _emergencyCharging = EmergencyCharging::Stopping;
         provider.setTargetPower(0);
-        if (provider.getOutputCurrent().value_or(0) < 1) {
+        // outdated values cannot confirm the ramp-down, e.g., the Huawei
+        // provider keeps the last output current while unreachable.
+        if (!provider.isDataValid() || provider.getOutputCurrent().value_or(0) < 1) {
             DTU_LOGI("Emergency charge finished");
             _emergencyCharging = EmergencyCharging::Inactive;
             provider.setEmergencyCharging(false);

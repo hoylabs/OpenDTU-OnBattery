@@ -146,8 +146,9 @@ void Provider::loop()
 
     auto oOutputCurrent = _dataPoints.get<DataPointLabel::OutputCurrent>();
 
-    // Internal PSU power pin (slot detect) control
-    if (oOutputCurrent && *oOutputCurrent > HUAWEI_AUTO_MODE_SHUTDOWN_CURRENT) {
+    // Internal PSU power pin (slot detect) control. the last output current
+    // is kept while the PSU is unreachable, it must not keep the output enabled.
+    if (isDataValid() && oOutputCurrent && *oOutputCurrent > HUAWEI_AUTO_MODE_SHUTDOWN_CURRENT) {
         _outputCurrentOnSinceMillis = millis();
     }
 
@@ -168,7 +169,10 @@ void Provider::loop()
 
 bool Provider::isDataValid() const
 {
-    return _dataPoints.get<DataPointLabel::OutputVoltage>().value_or(0) > 0
+    // the hardware interface keeps the last values if the PSU stops responding
+    // on the CAN bus, but reports it as unreachable after a timeout.
+    return _dataPoints.get<DataPointLabel::Reachable>().value_or(false)
+        && _dataPoints.get<DataPointLabel::OutputVoltage>().value_or(0) > 0
         && _dataPoints.get<DataPointLabel::OutputPower>()
         && _dataPoints.get<DataPointLabel::OutputCurrent>();
 }
