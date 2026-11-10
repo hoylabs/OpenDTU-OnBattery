@@ -11,7 +11,6 @@ friend class Provider;
 public:
     void getLiveViewData(JsonVariant& root) const final;
     void mqttPublish() const final;
-    bool getImmediateChargingRequest() const { return _chargeImmediately; };
 
 private:
     void setLastUpdate(uint32_t ts) { _lastUpdate = ts; }
@@ -76,8 +75,6 @@ private:
     bool _warningHighTemperatureCharge;
     bool _warningInternalFailure;
     bool _warningCellImbalance;
-
-    bool _chargeImmediately;
 };
 
 } // namespace Batteries::Pytes

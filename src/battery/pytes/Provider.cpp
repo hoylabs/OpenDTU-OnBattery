@@ -184,7 +184,7 @@ void Provider::onMessage(twai_message_t rx_message)
         }
 
         case 0x360: { // Victron protocol: Charging request
-            _stats->_chargeImmediately = rx_message.data[0]; // 0xff requests charging.
+            _stats->setChargeImmediately(rx_message.data[0]); // 0xff requests charging.
             DTU_LOGD("chargeImmediately: %d", _stats->_chargeImmediately);
             break;
         }
@@ -425,7 +425,7 @@ void Provider::onMessage(twai_message_t rx_message)
             // at > 12 %. byte 5: modules blocking charge. same condition the
             // battery uses for the charge request in the Victron protocol
             // (0x360).
-            _stats->_chargeImmediately = (rx_message.data[2] || rx_message.data[3]) && !rx_message.data[5];
+            _stats->setChargeImmediately((rx_message.data[2] || rx_message.data[3]) && !rx_message.data[5]);
             // byte 4: full charge request, raised while a module stays below
             // 97 % SoC for too long.
             _stats->_fullChargeRequest = static_cast<bool>(rx_message.data[4]);
