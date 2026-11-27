@@ -99,12 +99,17 @@ void Provider::loop()
 
 bool Provider::isDataValid() const
 {
+    // the minimum power is not needed for emergency charging
+    return isEmergencyDataValid() && _dataCurrent.get<DataPointLabel::MinAcPower>();
+}
+
+bool Provider::isEmergencyDataValid() const
+{
     if (isDataOutdated()) { return false; }
 
     return getPower()
         && _dataCurrent.get<DataPointLabel::DcVoltage>().value_or(0) > 0
         && _dataCurrent.get<DataPointLabel::DcCurrent>()
-        && _dataCurrent.get<DataPointLabel::MinAcPower>()
         && _dataCurrent.get<DataPointLabel::MaxAcPower>();
 }
 

@@ -23,6 +23,13 @@ public:
     // true if all values required for power control are known
     virtual bool isDataValid() const = 0;
 
+    // true if the values required for emergency charging are known. these
+    // are fewer than for power control, which also needs the minimum power.
+    virtual bool isEmergencyDataValid() const { return isDataValid(); }
+
+    // true while the charger delivers power, regardless of its target
+    virtual bool isOutputActive() const { return getOutputCurrent().value_or(0) >= 1; }
+
     // the power the limits and targets refer to
     virtual std::optional<float> getPower() const = 0;
     virtual float getMinPower() const = 0;

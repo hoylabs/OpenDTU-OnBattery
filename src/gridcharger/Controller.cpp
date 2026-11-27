@@ -93,22 +93,24 @@ void Controller::blockAutoPower(uint32_t duration)
 // here: the charger's output current is polled less often, it lags behind
 // while the charger ramps up. waiting for the charger to react before
 // lowering again avoids lowering by the same excess twice.
-void Controller::limitToBatteryChargeCurrent()
+// returns true if the target was lowered.
+bool Controller::limitToBatteryChargeCurrent()
 {
     auto& provider = *_upProvider;
 
     float excessCurrent = Battery.getStats()->getChargeCurrent() - Battery.getChargeCurrentLimit();
-    if (excessCurrent < 0.5f) { return; }
-    if (millis() - _lastChargeCurrentLimitingMillis < ChargeCurrentLimitingIntervalMillis) { return; }
+    if (excessCurrent < 0.5f) { return false; }
+    if (millis() - _lastChargeCurrentLimitingMillis < ChargeCurrentLimitingIntervalMillis) { return false; }
     _lastChargeCurrentLimitingMillis = millis();
 
     float targetPower = provider.getTargetPower();
-    if (targetPower <= 0) { return; }
+    if (targetPower <= 0) { return false; }
 
     float newTargetPower = std::max(0.0f, targetPower - provider.convertCurrentToPower(excessCurrent));
     DTU_LOGD("Battery current exceeds its limit by %.1f A, lowering power to %.0f W",
             excessCurrent, newTargetPower);
     provider.setTargetPower(newTargetPower);
+    return true;
 }
 
 // returns true if emergency charging took over, i.e., automatic power control must not run.
@@ -125,11 +127,13 @@ bool Controller::emergencyControl()
 
     // a request that returns while we are still ramping down restarts emergency charging
     if (_emergencyCharging != EmergencyCharging::Active && chargingRequested) {
-        if (!provider.isDataValid()) {
+        if (!provider.isEmergencyDataValid()) {
             // TODO(schlimmchen): if this situation actually occurs, this message
             // will be printed with high frequency for a prolonged time. how can
             // we deal with that?
             DTU_LOGW("Cannot perform emergency charging while critical charger values are unknown");
+            // do not keep sending a target that was set before the values became outdated
+            if (provider.getTargetPower() > 0) { provider.setTargetPower(0); }
             return true;
         }
 
@@ -140,7 +144,7 @@ bool Controller::emergencyControl()
     }
 
     if (_emergencyCharging == EmergencyCharging::Active && chargingRequested) {
-        if (!provider.isDataValid()) {
+        if (!provider.isEmergencyDataValid()) {
             // the charger cannot be controlled based on outdated values.
             // recalculate the setpoint as soon as they are valid again.
             if (provider.getTargetPower() > 0) {
@@ -174,7 +178,7 @@ bool Controller::emergencyControl()
         provider.setTargetPower(0);
         // outdated values cannot confirm the ramp-down, e.g., the Huawei
         // provider keeps the last output current while unreachable.
-        if (!provider.isDataValid() || provider.getOutputCurrent().value_or(0) < 1) {
+        if (!provider.isEmergencyDataValid() || provider.getOutputCurrent().value_or(0) < 1) {
             DTU_LOGI("Emergency charge finished");
             _emergencyCharging = EmergencyCharging::Inactive;
             provider.setEmergencyCharging(false);
@@ -209,7 +213,12 @@ void Controller::autoPowerControl()
         return;
     }
 
-    limitToBatteryChargeCurrent();
+    // the reduction needs time to take effect, a calculation based on the
+    // output measured before it would replace it with a higher target.
+    if (limitToBatteryChargeCurrent()) {
+        blockAutoPower(provider.getSettleMillis());
+        return;
+    }
 
     // We may have set a value recently and still wait for output stabilization
     if (millis() - _autoPowerBlockedSinceMillis < _autoPowerBlockedForMillis) { return; }
@@ -219,6 +228,12 @@ void Controller::autoPowerControl()
         provider.setTargetPower(0);
         // Don't run auto mode for a second now. Otherwise we may send too much over the CAN bus
         blockAutoPower(1000);
+        return;
+    }
+
+    // e.g., the Trucki refuses to charge while the battery is full
+    if (provider.getMaxPower() <= 0) {
+        if (provider.getTargetPower() > 0) { provider.setTargetPower(0); }
         return;
     }
 
@@ -320,8 +335,8 @@ bool Controller::getAutoPowerStatus() const
     // active, so battery-powered inverters do not start while it ramps down.
     return _upProvider->getTargetPower() > 0
         || ((_upProvider->isAutoPowerAllowed() || _emergencyCharging != EmergencyCharging::Inactive)
-            && _upProvider->isDataValid()
-            && _upProvider->getOutputCurrent().value_or(0) >= 1);
+            && _upProvider->isEmergencyDataValid()
+            && _upProvider->isOutputActive());
 }
 
 std::shared_ptr<Stats const> Controller::getStats() const

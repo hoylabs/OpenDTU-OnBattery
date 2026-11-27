@@ -17,6 +17,11 @@ public:
     std::shared_ptr<::GridChargers::Stats> getStats() const final { return _stats; }
 
     bool isDataValid() const final;
+    bool isEmergencyDataValid() const final;
+    bool isOutputActive() const final {
+        return _dataCurrent.get<DataPointLabel::DcPower>().value_or(0) > 0
+            || _dataCurrent.get<DataPointLabel::DcCurrent>().value_or(0) >= 1;
+    }
     std::optional<float> getPower() const final;
     float getMinPower() const final { return _dataCurrent.get<DataPointLabel::MinAcPower>().value_or(0); }
     float getMaxPower() const final;
@@ -47,6 +52,7 @@ private:
         // DC values and the AC power setpoint are only polled via HTTP, while
         // the UDP responses refresh AC power, max AC power and battery state.
         if (getDataAge<DataPointLabel::DcVoltage>() > DATA_MAX_AGE_MS) { return true; }
+        if (getDataAge<DataPointLabel::DcCurrent>() > DATA_MAX_AGE_MS) { return true; }
 
         // the AC power is the base for new targets. every UDP response and
         // HTTP poll refreshes it. if neither arrived for this long, the Trucki

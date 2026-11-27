@@ -26,7 +26,7 @@ private:
     void powerControlLoop();
     bool emergencyControl();
     void autoPowerControl();
-    void limitToBatteryChargeCurrent();
+    bool limitToBatteryChargeCurrent();
     void blockAutoPower(uint32_t duration);
     float getPermissiblePower() const;
 

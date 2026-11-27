@@ -213,7 +213,9 @@ void Provider::setEmergencyCharging(bool active)
     _emergencyCharging = active;
 
     if (active) {
-        // The PSU must deliver power regardless of the mode
+        // The PSU must deliver power regardless of the mode. forget the cached
+        // state, as a production-off command via MQTT does not update it.
+        _oOutputEnabled = std::nullopt;
         enableOutput();
         _outputCurrentOnSinceMillis = millis();
         return;
@@ -323,7 +325,8 @@ void Provider::setMode(uint8_t mode) {
     // must be checked before the mode changes, otherwise the current
     // set by the automatic power control would remain when switching
     // to mode ON or OFF.
-    if (_mode == HUAWEI_MODE_AUTO_INT && mode != HUAWEI_MODE_AUTO_INT) {
+    // under emergency control the current stays until the emergency request ends.
+    if (_mode == HUAWEI_MODE_AUTO_INT && mode != HUAWEI_MODE_AUTO_INT && !_emergencyCharging) {
         _setParameter(0, HardwareInterface::Setting::OnlineCurrent);
     }
 
