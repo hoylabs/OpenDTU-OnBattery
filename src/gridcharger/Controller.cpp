@@ -76,35 +76,46 @@ void Controller::loop()
 
 void Controller::powerControlLoop()
 {
-    auto const& config = Configuration.get();
+    if (emergencyControl()) { return; }
+    autoPowerControl();
+}
+
+void Controller::blockAutoPower(uint32_t duration)
+{
+    _autoPowerBlockedSinceMillis = millis();
+    _autoPowerBlockedForMillis = duration;
+}
+
+// the battery may accept less at any time, e.g., if other sources (solar
+// chargers) charge it more. new (higher) targets wait for the output to
+// settle, but if the battery current exceeds its limit, the target is
+// lowered by the excess immediately. only the battery current is used
+// here: the charger's output current is polled less often, it lags behind
+// while the charger ramps up. waiting for the charger to react before
+// lowering again avoids lowering by the same excess twice.
+void Controller::limitToBatteryChargeCurrent()
+{
     auto& provider = *_upProvider;
 
-    auto blockAutoPower = [this](uint32_t millis_) {
-        _autoPowerBlockedSinceMillis = millis();
-        _autoPowerBlockedForMillis = millis_;
-    };
+    float excessCurrent = Battery.getStats()->getChargeCurrent() - Battery.getChargeCurrentLimit();
+    if (excessCurrent < 0.5f) { return; }
+    if (millis() - _lastChargeCurrentLimitingMillis < ChargeCurrentLimitingIntervalMillis) { return; }
+    _lastChargeCurrentLimitingMillis = millis();
 
-    // the battery may accept less at any time, e.g., if other sources (solar
-    // chargers) charge it more. new (higher) targets wait for the output to
-    // settle, but if the battery current exceeds its limit, the target is
-    // lowered by the excess immediately. only the battery current is used
-    // here: the charger's output current is polled less often, it lags behind
-    // while the charger ramps up. waiting for the charger to react before
-    // lowering again avoids lowering by the same excess twice.
-    auto limitToBatteryChargeCurrent = [this, &provider]() {
-        float excessCurrent = Battery.getStats()->getChargeCurrent() - Battery.getChargeCurrentLimit();
-        if (excessCurrent < 0.5f) { return; }
-        if (millis() - _lastChargeCurrentLimitingMillis < ChargeCurrentLimitingIntervalMillis) { return; }
-        _lastChargeCurrentLimitingMillis = millis();
+    float targetPower = provider.getTargetPower();
+    if (targetPower <= 0) { return; }
 
-        float targetPower = provider.getTargetPower();
-        if (targetPower <= 0) { return; }
+    float newTargetPower = std::max(0.0f, targetPower - provider.convertCurrentToPower(excessCurrent));
+    DTU_LOGD("Battery current exceeds its limit by %.1f A, lowering power to %.0f W",
+            excessCurrent, newTargetPower);
+    provider.setTargetPower(newTargetPower);
+}
 
-        float newTargetPower = std::max(0.0f, targetPower - provider.convertCurrentToPower(excessCurrent));
-        DTU_LOGD("Battery current exceeds its limit by %.1f A, lowering power to %.0f W",
-                excessCurrent, newTargetPower);
-        provider.setTargetPower(newTargetPower);
-    };
+// returns true if emergency charging took over, i.e., automatic power control must not run.
+bool Controller::emergencyControl()
+{
+    auto const& config = Configuration.get();
+    auto& provider = *_upProvider;
 
     // ***********************
     // Emergency charge
@@ -119,7 +130,7 @@ void Controller::powerControlLoop()
             // will be printed with high frequency for a prolonged time. how can
             // we deal with that?
             DTU_LOGW("Cannot perform emergency charging while critical charger values are unknown");
-            return;
+            return true;
         }
 
         DTU_LOGI("Emergency charge requested");
@@ -137,7 +148,7 @@ void Controller::powerControlLoop()
                 provider.setTargetPower(0);
             }
             _oLastEmergencyUpdateMillis = std::nullopt;
-            return;
+            return true;
         }
 
         // Do not let automatic power control override the emergency setpoint.
@@ -145,14 +156,14 @@ void Controller::powerControlLoop()
         // change over time, so the setpoint is updated periodically.
         if (_oLastEmergencyUpdateMillis && millis() - *_oLastEmergencyUpdateMillis < provider.getSettleMillis()) {
             limitToBatteryChargeCurrent();
-            return;
+            return true;
         }
         _oLastEmergencyUpdateMillis = millis();
 
         float power = std::max(0.0f, std::min(provider.getMaxPower(), getPermissiblePower()));
         DTU_LOGD("Emergency charge with %.0f W (max %.0f W)", power, provider.getMaxPower());
         provider.setTargetPower(power);
-        return;
+        return true;
     }
 
     if (_emergencyCharging != EmergencyCharging::Inactive) {
@@ -168,8 +179,16 @@ void Controller::powerControlLoop()
             _emergencyCharging = EmergencyCharging::Inactive;
             provider.setEmergencyCharging(false);
         }
-        return;
+        return true;
     }
+
+    return false;
+}
+
+void Controller::autoPowerControl()
+{
+    auto const& config = Configuration.get();
+    auto& provider = *_upProvider;
 
     // ***********************
     // Automatic power control
@@ -297,7 +316,11 @@ bool Controller::getAutoPowerStatus() const
 
     if (!_upProvider) { return false; }
 
-    return _upProvider->getTargetPower() > 0;
+    // a charger that still draws power after its target dropped to 0 counts as
+    // active, so battery-powered inverters do not start while it ramps down.
+    return _upProvider->getTargetPower() > 0
+        || (_upProvider->isAutoPowerAllowed() && _upProvider->isDataValid()
+            && _upProvider->getOutputCurrent().value_or(0) >= 1);
 }
 
 std::shared_ptr<Stats const> Controller::getStats() const

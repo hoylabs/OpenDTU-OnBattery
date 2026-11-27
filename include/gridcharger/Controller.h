@@ -24,6 +24,10 @@ public:
 private:
     void loop();
     void powerControlLoop();
+    bool emergencyControl();
+    void autoPowerControl();
+    void limitToBatteryChargeCurrent();
+    void blockAutoPower(uint32_t duration);
     float getPermissiblePower() const;
 
     Task _loopTask;
