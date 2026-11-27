@@ -319,7 +319,8 @@ bool Controller::getAutoPowerStatus() const
     // a charger that still draws power after its target dropped to 0 counts as
     // active, so battery-powered inverters do not start while it ramps down.
     return _upProvider->getTargetPower() > 0
-        || (_upProvider->isAutoPowerAllowed() && _upProvider->isDataValid()
+        || ((_upProvider->isAutoPowerAllowed() || _emergencyCharging != EmergencyCharging::Inactive)
+            && _upProvider->isDataValid()
             && _upProvider->getOutputCurrent().value_or(0) >= 1);
 }
 
