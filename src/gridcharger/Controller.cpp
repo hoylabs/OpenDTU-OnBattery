@@ -215,7 +215,8 @@ void Controller::autoPowerControl()
 
     // the reduction needs time to take effect, a calculation based on the
     // output measured before it would replace it with a higher target.
-    if (limitToBatteryChargeCurrent()) {
+    // if an inverter is producing, the target is set to 0 below instead.
+    if (limitToBatteryChargeCurrent() && !PowerLimiter.isGovernedBatteryPoweredInverterProducing()) {
         blockAutoPower(provider.getSettleMillis());
         return;
     }

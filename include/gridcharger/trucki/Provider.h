@@ -19,7 +19,9 @@ public:
     bool isDataValid() const final;
     bool isEmergencyDataValid() const final;
     bool isOutputActive() const final {
-        return _dataCurrent.get<DataPointLabel::DcPower>().value_or(0) > 0
+        // the container keeps the last DC power if a response omits it
+        bool dcPowerFresh = getDataAge<DataPointLabel::DcPower>() <= DATA_MAX_AGE_MS;
+        return (dcPowerFresh && _dataCurrent.get<DataPointLabel::DcPower>().value_or(0) > 0)
             || _dataCurrent.get<DataPointLabel::DcCurrent>().value_or(0) >= 1;
     }
     std::optional<float> getPower() const final;
