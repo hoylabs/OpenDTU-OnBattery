@@ -213,6 +213,12 @@ void Controller::autoPowerControl()
         return;
     }
 
+    // e.g., the Trucki refuses to charge while the battery is full
+    if (provider.getMaxPower() <= 0) {
+        if (provider.getTargetPower() > 0) { provider.setTargetPower(0); }
+        return;
+    }
+
     // the reduction needs time to take effect, a calculation based on the
     // output measured before it would replace it with a higher target.
     // if an inverter is producing, the target is set to 0 below instead.
@@ -229,12 +235,6 @@ void Controller::autoPowerControl()
         provider.setTargetPower(0);
         // Don't run auto mode for a second now. Otherwise we may send too much over the CAN bus
         blockAutoPower(1000);
-        return;
-    }
-
-    // e.g., the Trucki refuses to charge while the battery is full
-    if (provider.getMaxPower() <= 0) {
-        if (provider.getTargetPower() > 0) { provider.setTargetPower(0); }
         return;
     }
 
