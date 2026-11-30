@@ -159,7 +159,8 @@ bool Controller::emergencyControl()
         // The charge current limit and the charging current of other sources
         // change over time, so the setpoint is updated periodically.
         if (_oLastEmergencyUpdateMillis && millis() - *_oLastEmergencyUpdateMillis < provider.getSettleMillis()) {
-            limitToBatteryChargeCurrent();
+            // a reduction needs time to take effect as well
+            if (limitToBatteryChargeCurrent()) { _oLastEmergencyUpdateMillis = millis(); }
             return true;
         }
         _oLastEmergencyUpdateMillis = millis();
@@ -219,24 +220,28 @@ void Controller::autoPowerControl()
         return;
     }
 
+    // We may have set a value recently and still wait for output stabilization
+    bool settling = millis() - _autoPowerBlockedSinceMillis < _autoPowerBlockedForMillis;
+
+    // an active inverter takes precedence over the stabilization delay
+    if (PowerLimiter.isGovernedBatteryPoweredInverterProducing()) {
+        if (provider.getTargetPower() > 0 || !settling) {
+            if (provider.getTargetPower() > 0) { DTU_LOGI("Inverter is active, disable charger"); }
+            provider.setTargetPower(0);
+            // Don't run auto mode for a second now. Otherwise we may send too much over the CAN bus
+            blockAutoPower(1000);
+        }
+        return;
+    }
+
     // the reduction needs time to take effect, a calculation based on the
     // output measured before it would replace it with a higher target.
-    // if an inverter is producing, the target is set to 0 below instead.
-    if (limitToBatteryChargeCurrent() && !PowerLimiter.isGovernedBatteryPoweredInverterProducing()) {
+    if (limitToBatteryChargeCurrent()) {
         blockAutoPower(provider.getSettleMillis());
         return;
     }
 
-    // We may have set a value recently and still wait for output stabilization
-    if (millis() - _autoPowerBlockedSinceMillis < _autoPowerBlockedForMillis) { return; }
-
-    if (PowerLimiter.isGovernedBatteryPoweredInverterProducing()) {
-        if (provider.getTargetPower() > 0) { DTU_LOGI("Inverter is active, disable charger"); }
-        provider.setTargetPower(0);
-        // Don't run auto mode for a second now. Otherwise we may send too much over the CAN bus
-        blockAutoPower(1000);
-        return;
-    }
+    if (settling) { return; }
 
     if (provider.isAutoPowerResumable()) {
         _autoPowerEnabledCounter = 10;
