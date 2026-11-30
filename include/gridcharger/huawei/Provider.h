@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -85,7 +86,8 @@ private:
 
     std::mutex _mutex;
     std::optional<bool> _oOutputEnabled;
-    uint8_t _mode = HUAWEI_MODE_AUTO_EXT;
+    // written by MQTT commands under the mutex, read by the controller without
+    std::atomic<uint8_t> _mode { HUAWEI_MODE_AUTO_EXT };
     bool _emergencyCharging = false;
 
     DataPointContainer _dataPoints;
