@@ -41,7 +41,11 @@ public:
     float convertCurrentToPower(float current) const final;
     bool isAutoPowerResumable() const final;
     void setEmergencyCharging(bool active) final;
-    uint32_t getSettleMillis() const final { return 2 * HardwareInterface::DataRequestIntervalMillis; }
+    // the new power shows in the power meter about 5 s after the command: the
+    // PSU takes the command, ramps and the meter follows. waiting less makes the
+    // controller act on a reading that does not include its last command, which
+    // makes the output oscillate between about 160 W and 510 W.
+    uint32_t getSettleMillis() const final { return 4 * HardwareInterface::DataRequestIntervalMillis; }
 
     void setProduction(bool enable);
     void setParameter(float val, HardwareInterface::Setting setting);
