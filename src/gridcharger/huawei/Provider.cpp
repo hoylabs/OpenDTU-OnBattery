@@ -2,12 +2,9 @@
 /*
  * Copyright (C) 2023 Malte Schmidt and others
  */
-#include <battery/Controller.h>
 #include <gridcharger/huawei/Provider.h>
 #include <gridcharger/huawei/MCP2515.h>
 #include <gridcharger/huawei/TWAI.h>
-#include <powermeter/Controller.h>
-#include <PowerLimiter.h>
 #include <Configuration.h>
 #include <LogHelper.h>
 #include <MqttSettings.h>
@@ -148,165 +145,96 @@ void Provider::loop()
     }
 
     auto oOutputCurrent = _dataPoints.get<DataPointLabel::OutputCurrent>();
-    auto oOutputVoltage = _dataPoints.get<DataPointLabel::OutputVoltage>();
-    auto oOutputPower = _dataPoints.get<DataPointLabel::OutputPower>();
-    auto oEfficiency = _dataPoints.get<DataPointLabel::Efficiency>();
-    auto efficiency = oEfficiency ? (*oEfficiency > 50 ? *oEfficiency / 100 : 1.0) : 1.0;
 
-    // Internal PSU power pin (slot detect) control
-    if (oOutputCurrent && *oOutputCurrent > HUAWEI_AUTO_MODE_SHUTDOWN_CURRENT) {
+    // Internal PSU power pin (slot detect) control. the last output current
+    // is kept while the PSU is unreachable, it must not keep the output enabled.
+    if (isDataValid() && oOutputCurrent && *oOutputCurrent > HUAWEI_AUTO_MODE_SHUTDOWN_CURRENT) {
         _outputCurrentOnSinceMillis = millis();
     }
 
-    if (millis() - _outputCurrentOnSinceMillis > HUAWEI_AUTO_MODE_SHUTDOWN_DELAY &&
+    if (!_emergencyCharging &&
+            millis() - _outputCurrentOnSinceMillis > HUAWEI_AUTO_MODE_SHUTDOWN_DELAY &&
             (_mode == HUAWEI_MODE_AUTO_EXT || _mode == HUAWEI_MODE_AUTO_INT)) {
         disableOutput();
     }
 
-    using Setting = HardwareInterface::Setting;
-
-    if (_mode == HUAWEI_MODE_AUTO_INT || _batteryEmergencyCharging) {
-
-        // Set voltage limit in periodic intervals if we're in auto mode or if emergency battery charge is requested.
-        if (!_oLastAutoModePeriodicIntMillis || millis() - *_oLastAutoModePeriodicIntMillis > 60000) {
-            DTU_LOGI("Periodically setting voltage limit: %f", config.GridCharger.AutoPowerVoltageLimit);
-            _setParameter(config.GridCharger.AutoPowerVoltageLimit, Setting::OnlineVoltage);
-            _oLastAutoModePeriodicIntMillis = millis();
-        }
+    // Set voltage limit in periodic intervals if we're in auto mode or if emergency battery charge is requested.
+    if ((_mode == HUAWEI_MODE_AUTO_INT || _emergencyCharging) &&
+            (!_oLastAutoModePeriodicIntMillis || millis() - *_oLastAutoModePeriodicIntMillis > 60000)) {
+        DTU_LOGI("Periodically setting voltage limit: %f", config.GridCharger.AutoPowerVoltageLimit);
+        _setParameter(config.GridCharger.AutoPowerVoltageLimit, HardwareInterface::Setting::OnlineVoltage);
+        _oLastAutoModePeriodicIntMillis = millis();
     }
+}
 
-    // ***********************
-    // Emergency charge
-    // ***********************
-    auto stats = Battery.getStats();
-    if (!_batteryEmergencyCharging && config.GridCharger.EmergencyChargeEnabled && stats->getImmediateChargingRequest()) {
-        if (!oOutputVoltage) {
-            // TODO(schlimmchen): if this situation actually occurs, this message
-            // will be printed with high frequency for a prolonged time. how can
-            // we deal with that?
-            DTU_LOGW("Cannot perform emergency charging with unknown PSU output voltage value");
-            return;
-        }
+bool Provider::isDataValid() const
+{
+    // the hardware interface keeps the last values if the PSU stops responding
+    // on the CAN bus, but reports it as unreachable after a timeout.
+    return _dataPoints.get<DataPointLabel::Reachable>().value_or(false)
+        && _dataPoints.get<DataPointLabel::OutputVoltage>().value_or(0) > 0
+        && _dataPoints.get<DataPointLabel::OutputPower>()
+        && _dataPoints.get<DataPointLabel::OutputCurrent>();
+}
 
-        _batteryEmergencyCharging = true;
+float Provider::getMinPower() const
+{
+    return Configuration.get().GridCharger.AutoPowerLowerPowerLimit;
+}
 
-        // Set output current
-        float outputCurrent = config.GridCharger.AutoPowerUpperPowerLimit / *oOutputVoltage;
-        DTU_LOGI("Emergency Charge Output current %.02f", outputCurrent);
-        _setParameter(outputCurrent, Setting::OnlineCurrent);
+float Provider::getMaxPower() const
+{
+    return Configuration.get().GridCharger.AutoPowerUpperPowerLimit;
+}
+
+float Provider::convertGridPowerDelta(float gridPowerDelta) const
+{
+    // the limits and targets refer to the output power
+    auto oEfficiency = _dataPoints.get<DataPointLabel::Efficiency>();
+    auto efficiency = oEfficiency ? (*oEfficiency > 50 ? *oEfficiency / 100 : 1.0) : 1.0;
+    return gridPowerDelta * efficiency;
+}
+
+float Provider::convertCurrentToPower(float current) const
+{
+    return current * _dataPoints.get<DataPointLabel::OutputVoltage>().value_or(0);
+}
+
+bool Provider::isAutoPowerResumable() const
+{
+    auto oOutputVoltage = _dataPoints.get<DataPointLabel::OutputVoltage>();
+    return oOutputVoltage && *oOutputVoltage < Configuration.get().GridCharger.AutoPowerEnableVoltageLimit;
+}
+
+void Provider::setEmergencyCharging(bool active)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+
+    _emergencyCharging = active;
+
+    if (active) {
+        // The PSU must deliver power regardless of the mode. forget the cached
+        // state, as a production-off command via MQTT does not update it.
+        _oOutputEnabled = std::nullopt;
+        enableOutput();
+        _outputCurrentOnSinceMillis = millis();
         return;
     }
 
-    if (_batteryEmergencyCharging && !stats->getImmediateChargingRequest()) {
-        // Battery request has changed. Set current to 0, wait for PSU to respond and then clear state
-        // TODO(schlimmchen): this is repeated very often for up to (polling interval) seconds. maybe
-        // trigger sending request for data immediately? otherwise implement a backoff instead.
-        _setParameter(0, Setting::OnlineCurrent);
-        if (oOutputCurrent && *oOutputCurrent < 1) {
-            _batteryEmergencyCharging = false;
-        }
-        return;
-    }
+    // switching off was deferred while emergency charging
+    if (_mode == HUAWEI_MODE_OFF) { disableOutput(); }
+}
 
-    // ***********************
-    // Automatic power control
-    // ***********************
-    if (_mode == HUAWEI_MODE_AUTO_INT ) {
-        // Check if we should run automatic power calculation at all.
-        // We may have set a value recently and still wait for output stabilization
-        if (isAutoModeBlocked()) {
-            return;
-        }
+void Provider::applyTargetPower(float power)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
 
-        if (!oOutputVoltage || !oOutputPower || !oOutputCurrent) {
-            DTU_LOGW("Cannot perform auto power control while critical PSU values are still unknown");
-            blockAutoMode(1000);
-            return;
-        }
+    auto oOutputVoltage = _dataPoints.get<DataPointLabel::OutputVoltage>();
+    float outputCurrent = (oOutputVoltage && *oOutputVoltage > 0) ? power / *oOutputVoltage : 0;
+    outputCurrent = std::min(outputCurrent, MAX_ONLINE_CURRENT);
 
-        // Re-enable automatic power control if the output voltage has dropped below threshold
-        if (oOutputVoltage && *oOutputVoltage < config.GridCharger.AutoPowerEnableVoltageLimit ) {
-            _autoPowerEnabledCounter = 10;
-        }
-
-        if (PowerLimiter.isGovernedBatteryPoweredInverterProducing()) {
-            _setParameter(0.0, Setting::OnlineCurrent);
-            // Don't run auto mode for a second now. Otherwise we may send too much over the CAN bus
-            blockAutoMode(1000);
-            DTU_LOGI("Inverter is active, disable PSU");
-            return;
-        }
-
-        if (PowerMeter.getLastUpdate() != _lastPowerMeterUpdateReceivedMillis &&
-                _autoPowerEnabledCounter > 0) {
-            // We have received a new PowerMeter value. Also we're _autoPowerEnabled
-            // So we're good to calculate a new limit
-
-            _lastPowerMeterUpdateReceivedMillis = PowerMeter.getLastUpdate();
-
-            // input power diff will be (close to) zero if the power meter value
-            // reads what the user specified as the target power consumption.
-            float inputPowerDiff = -1 * round(PowerMeter.getPowerTotal());
-            inputPowerDiff += config.GridCharger.AutoPowerTargetPowerConsumption;
-
-            // target output power is current output adjusted for difference to desired input power
-            float newOutputPowerTarget = *oOutputPower + (inputPowerDiff * efficiency);
-
-            DTU_LOGD("input diff: %.0f, new output target: %.0f, current output: %.01f",
-                inputPowerDiff, newOutputPowerTarget, *oOutputPower);
-
-            // Check whether the battery SoC limit setting is enabled
-            if (config.Battery.Enabled && config.GridCharger.AutoPowerBatterySoCLimitsEnabled) {
-                uint8_t _batterySoC = Battery.getStats()->getSoC();
-                // Sets power limit to 0 if the BMS reported SoC reaches or exceeds the user configured value
-                if (_batterySoC >= config.GridCharger.AutoPowerStopBatterySoCThreshold) {
-                    newOutputPowerTarget = 0;
-                    DTU_LOGD("Current battery SoC %i reached stop threshold %i, so new output target is %f",
-                            _batterySoC, config.GridCharger.AutoPowerStopBatterySoCThreshold, newOutputPowerTarget);
-                }
-            }
-
-            if (newOutputPowerTarget > config.GridCharger.AutoPowerLowerPowerLimit) {
-                // Check if the output power has dropped below the lower limit (i.e. the battery is full)
-                // and if the PSU should be turned off. Also we use a simple counter mechanism here to be able
-                // to ramp up from zero output power when starting up
-                if (*oOutputPower < config.GridCharger.AutoPowerLowerPowerLimit) {
-                    DTU_LOGI("Power and voltage limit reached. Disabling automatic power control.");
-                    _autoPowerEnabledCounter--;
-                    if (_autoPowerEnabledCounter == 0) {
-                        _autoPowerEnabled = false;
-                        _setParameter(0.0, Setting::OnlineCurrent);
-                        return;
-                    }
-                } else {
-                    _autoPowerEnabledCounter = 10;
-                }
-
-                newOutputPowerTarget = std::min(newOutputPowerTarget, config.GridCharger.AutoPowerUpperPowerLimit);
-
-                float calculatedCurrent = newOutputPowerTarget / *oOutputVoltage;
-
-                // Limit output current
-                float permissibleCurrent = Battery.getChargeCurrentLimit() - (stats->getChargeCurrent() - *oOutputCurrent); // battery current limit - current from other sources, e.g. Victron MPPT charger
-                float outputCurrent = std::min(calculatedCurrent, permissibleCurrent);
-                outputCurrent = outputCurrent > 0 ? outputCurrent : 0;
-
-                DTU_LOGD("Setting output current to %.2fA. This is the lower value of "
-                        "calculated %.2fA and BMS permissible %.2fA currents",
-                        outputCurrent, calculatedCurrent, permissibleCurrent);
-
-                _autoPowerEnabled = true;
-                _setParameter(outputCurrent, Setting::OnlineCurrent);
-
-                // Don't run auto mode some time to allow for output stabilization after issuing a new value
-                blockAutoMode(2 * HardwareInterface::DataRequestIntervalMillis);
-            } else {
-                // requested PL is below minium. Set current to 0
-                _autoPowerEnabled = false;
-                _setParameter(0.0, Setting::OnlineCurrent);
-            }
-        }
-    }
+    DTU_LOGD("Setting output current to %.2f A", outputCurrent);
+    _setParameter(outputCurrent, HardwareInterface::Setting::OnlineCurrent);
 }
 
 void Provider::setFan(bool online, bool fullSpeed)
@@ -386,17 +314,6 @@ void Provider::setMode(uint8_t mode) {
 
     if (!_upHardwareInterface) { return; }
 
-    if (mode == HUAWEI_MODE_OFF) {
-        disableOutput();
-        _mode = HUAWEI_MODE_OFF;
-        updateModeDataPoint();
-    }
-    if (mode == HUAWEI_MODE_ON) {
-        enableOutput();
-        _mode = HUAWEI_MODE_ON;
-        updateModeDataPoint();
-    }
-
     auto const& config = Configuration.get();
 
     if (mode == HUAWEI_MODE_AUTO_INT && !config.GridCharger.AutoPowerEnabled ) {
@@ -405,12 +322,23 @@ void Provider::setMode(uint8_t mode) {
         return;
     }
 
-    if (_mode == HUAWEI_MODE_AUTO_INT && mode != HUAWEI_MODE_AUTO_INT) {
-        _autoPowerEnabled = false;
+    // must be checked before the mode changes, otherwise the current
+    // set by the automatic power control would remain when switching
+    // to mode ON or OFF.
+    // under emergency control the current stays until the emergency request ends.
+    if (_mode == HUAWEI_MODE_AUTO_INT && mode != HUAWEI_MODE_AUTO_INT && !_emergencyCharging) {
         _setParameter(0, HardwareInterface::Setting::OnlineCurrent);
     }
 
-    if (mode == HUAWEI_MODE_AUTO_EXT || mode == HUAWEI_MODE_AUTO_INT) {
+    // while emergency charging, the output is disabled once it has ended
+    if (mode == HUAWEI_MODE_OFF && !_emergencyCharging) {
+        disableOutput();
+    }
+    if (mode == HUAWEI_MODE_ON) {
+        enableOutput();
+    }
+
+    if (mode <= HUAWEI_MODE_AUTO_INT) {
         _mode = mode;
         updateModeDataPoint();
     }

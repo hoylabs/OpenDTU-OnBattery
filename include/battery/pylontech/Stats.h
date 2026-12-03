@@ -11,7 +11,6 @@ friend class Provider;
 public:
     void getLiveViewData(JsonVariant& root) const final;
     void mqttPublish() const final;
-    bool getImmediateChargingRequest() const { return _chargeImmediately; } ;
 
 private:
     void setLastUpdate(uint32_t ts) { _lastUpdate = ts; }
@@ -38,7 +37,6 @@ private:
 
     bool _chargeEnabled;
     bool _dischargeEnabled;
-    bool _chargeImmediately;
 
     uint8_t _moduleCount;
 };

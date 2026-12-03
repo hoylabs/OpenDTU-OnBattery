@@ -61,8 +61,14 @@ public:
     bool isChargeCurrentLimitValid() const { return _lastUpdateChargeCurrentLimit > 0; }
 
     // returns true if the battery reached a critically low voltage/SoC,
-    // such that it is in need of charging to prevent degredation.
-    virtual bool getImmediateChargingRequest() const { return false; };
+    // such that it is in need of charging to prevent degredation. a request
+    // that the battery did not refresh within StaleRequestSeconds is ignored.
+    bool getImmediateChargingRequest() const {
+        // read the timestamp before millis(): the provider may update it in
+        // between, and a timestamp newer than "now" underflows the age.
+        uint32_t lastUpdate = _lastUpdateChargeImmediately;
+        return _chargeImmediately && (millis() - lastUpdate) / 1000 <= StaleRequestSeconds;
+    }
 
     // whether the battery reports a full charge request (a periodic full
     // charge it asks for, distinct from the critical immediate charging
@@ -76,6 +82,19 @@ protected:
 
     // the maximum age of data before battery is rendered as unreachable in Web UI
     virtual uint32_t getMaxAgeSeconds() const { return 20; }
+
+    // a cached request (e.g., to charge immediately) must not be trusted
+    // anymore if the battery stopped sending it.
+    static constexpr uint32_t StaleRequestSeconds = 60;
+
+    // for batteries that request charging immediately
+    void setChargeImmediately(bool value) {
+        _chargeImmediately = value;
+        _lastUpdateChargeImmediately = millis();
+    }
+
+    bool _chargeImmediately = false;
+    uint32_t _lastUpdateChargeImmediately = 0;
 
     void setSoC(float soc, uint8_t precision, uint32_t timestamp) {
         _soc = soc;

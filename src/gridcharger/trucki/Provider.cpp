@@ -2,9 +2,6 @@
 
 #include <gridcharger/trucki/Provider.h>
 #include <gridcharger/trucki/DataPoints.h>
-#include <battery/Controller.h>
-#include <powermeter/Controller.h>
-#include <PowerLimiter.h>
 #include <Utils.h>
 #include <WiFiUdp.h>
 #include <LogHelper.h>
@@ -86,8 +83,6 @@ void Provider::deinit()
 
 void Provider::loop()
 {
-    powerControlLoop();
-
     sendControlCommandRequest();
     parseControlCommandResponse();
 
@@ -102,160 +97,52 @@ void Provider::loop()
     }
 }
 
-void Provider::powerControlLoop()
+bool Provider::isDataValid() const
 {
-    auto& config = Configuration.get();
-
-    auto oMaxAcPower = _dataCurrent.get<DataPointLabel::MaxAcPower>();
-    auto oOutputPower = _dataCurrent.get<DataPointLabel::DcPower>();
-
-    // ***********************
-    // Emergency charge
-    // ***********************
-    auto stats = Battery.getStats();
-    if (!_batteryEmergencyCharging && config.GridCharger.EmergencyChargeEnabled && stats->getImmediateChargingRequest()) {
-        if (!oMaxAcPower) {
-            // TODO(andreasboehm): if this situation actually occurs, this message
-            // will be printed with high frequency for a prolonged time. how can
-            // we deal with that?
-            DTU_LOGW("Cannot perform emergency charging with unknown PSU max ac power value");
-            return;
-        }
-
-        _batteryEmergencyCharging = true;
-
-        DTU_LOGI("Emergency Charge AC Power %.02f", *oMaxAcPower);
-        setRequestedPowerAc(*oMaxAcPower);
-        return;
-    }
-
-    if (_batteryEmergencyCharging && !stats->getImmediateChargingRequest()) {
-        // Battery request has changed. Set current to 0, wait for PSU to respond and then clear state
-        setRequestedPowerAc(0);
-        if (oOutputPower && oOutputPower < 1) {
-            _batteryEmergencyCharging = false;
-        }
-        return;
-    }
-
-    // ***********************
-    // Automatic power control
-    // ***********************
-    if (config.GridCharger.AutoPowerEnabled) {
-        // check the data age before the stabilization delay below, so an
-        // outdated request is reset immediately.
-        if (isDataOutdated()) {
-            setRequestedPowerAc(0);
-            if (isAutoModeBlocked()) { return; }
-            DTU_LOGW("Cannot perform auto power control when critical PSU values are outdated");
-            blockAutoMode(1000);
-            return;
-        }
-
-        // Check if we should run automatic power calculation at all.
-        // We may have set a value recently and still wait for output stabilization
-        if (isAutoModeBlocked()) {
-            return;
-        }
-
-        if (PowerLimiter.isGovernedBatteryPoweredInverterProducing()) {
-            setRequestedPowerAc(0);
-            DTU_LOGI("Inverter is active, disable PSU");
-            blockAutoMode(1000);
-            return;
-        }
-
-        // The Trucki refuses to charge while the battery is full or the grid
-        // voltage is low. Firmware >= 1.09 reports this state via UDP. Older
-        // firmware reports a max AC power of 0 W instead (while the battery is
-        // full), which limits the requested power below. The state is ignored
-        // once outdated, the max AC power (also polled via HTTP) still applies.
-        bool batteryGridStateValid = millis() - _lastBatteryGridStateMillis < DATA_MAX_AGE_MS;
-        if (batteryGridStateValid && (_batteryGridState == BATTERY_GRID_STATE_VBAT_FULL
-                || _batteryGridState == BATTERY_GRID_STATE_VGRID_LOW_DELAYED
-                || _batteryGridState == BATTERY_GRID_STATE_VGRID_LOW)) {
-            setRequestedPowerAc(0);
-            blockAutoMode(1000);
-            return;
-        }
-
-        // the AC power drawn from the grid, which is what the power meter sees.
-        // the AC power is estimated by the Trucki based on an efficiency curve
-        // for Meanwell PSUs. it is known here, isDataOutdated() checks it.
-        auto oInputPower = _dataCurrent.get<DataPointLabel::AcPower>();
-
-        auto oOutputVoltage = _dataCurrent.get<DataPointLabel::DcVoltage>();
-        auto oMinAcPower = _dataCurrent.get<DataPointLabel::MinAcPower>();
-        auto oOutputCurrent = _dataCurrent.get<DataPointLabel::DcCurrent>();
-
-        if (!oInputPower || !oOutputVoltage || !oMinAcPower || !oMaxAcPower || !oOutputCurrent) {
-            DTU_LOGW("Cannot perform auto power control while critical PSU values are still unknown");
-            blockAutoMode(1000);
-            return;
-        }
-
-        // We have received a new PowerMeter value, so we're good to calculate a new limit.
-        // Note: VOUTSET is not a battery voltage limit. On Meanwell PSUs the Trucki parks
-        // it at the PSU's minimum output voltage while idle, so it must not gate this.
-        if (PowerMeter.getLastUpdate() != _lastPowerMeterUpdateReceivedMillis) {
-            _lastPowerMeterUpdateReceivedMillis = PowerMeter.getLastUpdate();
-
-            float powerTotal = round(PowerMeter.getPowerTotal());
-
-            // Calculate new power limit
-            float newPowerLimit = -1 * powerTotal;
-
-            // Powerlimit is the current AC input power + permissable Grid consumption
-            newPowerLimit += *oInputPower + config.GridCharger.AutoPowerTargetPowerConsumption;
-
-            DTU_LOGV("powerTotal: %.0f, inputPower: %.01f, newPowerLimit: %.0f", powerTotal, *oInputPower, newPowerLimit);
-
-            // Check whether the battery SoC limit setting is enabled
-            if (config.Battery.Enabled && config.GridCharger.AutoPowerBatterySoCLimitsEnabled) {
-                uint8_t _batterySoC = Battery.getStats()->getSoC();
-                // Sets power limit to 0 if the BMS reported SoC reaches or exceeds the user configured value
-                if (_batterySoC >= config.GridCharger.AutoPowerStopBatterySoCThreshold) {
-                    newPowerLimit = 0;
-                    DTU_LOGV("Current battery SoC %i reached stop threshold %i, set newPowerLimit to %f",
-                            _batterySoC, config.GridCharger.AutoPowerStopBatterySoCThreshold, newPowerLimit);
-                }
-            }
-
-            if (newPowerLimit >= *oMinAcPower) {
-                // Limit power to maximum
-                if (newPowerLimit > *oMaxAcPower) {
-                    newPowerLimit = *oMaxAcPower;
-                }
-
-                auto efficiency = _dataCurrent.get<DataPointLabel::Efficiency>().value_or(90) / 100.0f;
-                efficiency = efficiency > 0.5f ? efficiency : 0.9f;
-
-                // Calculate output current
-                float calculatedCurrent = efficiency * (newPowerLimit / *oOutputVoltage);
-
-                // Limit output current
-                float permissibleCurrent = Battery.getChargeCurrentLimit() - (stats->getChargeCurrent() - *oOutputCurrent); // battery current limit - current from other sources, e.g. Victron MPPT charger
-                float outputCurrent = std::min(calculatedCurrent, permissibleCurrent);
-                outputCurrent = outputCurrent > 0 ? outputCurrent : 0;
-
-                // calculate new power limit based on output current
-                newPowerLimit = (outputCurrent * *oOutputVoltage) / efficiency;
-
-                setRequestedPowerAc(newPowerLimit);
-
-                // Don't run auto mode some time to allow for output stabilization after issuing a new value
-                blockAutoMode(4 * DATA_POLLING_INTERVAL_MS);
-            } else {
-                // requested PL is below minium. Set power to 0
-                setRequestedPowerAc(0);
-            }
-        }
-    }
+    // the minimum power is not needed for emergency charging
+    return isEmergencyDataValid() && _dataCurrent.get<DataPointLabel::MinAcPower>();
 }
 
-void Provider::setRequestedPowerAc(float power)
+bool Provider::isEmergencyDataValid() const
 {
-    _requestedPowerAc = power;
+    if (isDataOutdated()) { return false; }
+
+    return getPower()
+        && _dataCurrent.get<DataPointLabel::DcVoltage>().value_or(0) > 0
+        && _dataCurrent.get<DataPointLabel::DcCurrent>()
+        && _dataCurrent.get<DataPointLabel::MaxAcPower>();
+}
+
+std::optional<float> Provider::getPower() const
+{
+    // the AC power drawn from the grid, which is what the power meter sees.
+    // the AC power is estimated by the Trucki based on an efficiency curve
+    // for Meanwell PSUs. isDataValid() requires it to be up to date.
+    return _dataCurrent.get<DataPointLabel::AcPower>();
+}
+
+float Provider::getMaxPower() const
+{
+    // The Trucki refuses to charge while the battery is full or the grid
+    // voltage is low. Firmware >= 1.09 reports this state via UDP. Older
+    // firmware reports a max AC power of 0 W instead (while the battery is
+    // full). The state is ignored once outdated, the max AC power (also
+    // polled via HTTP) still applies.
+    bool batteryGridStateValid = millis() - _lastBatteryGridStateMillis < DATA_MAX_AGE_MS;
+    if (batteryGridStateValid && (_batteryGridState == BATTERY_GRID_STATE_VBAT_FULL
+            || _batteryGridState == BATTERY_GRID_STATE_VGRID_LOW_DELAYED
+            || _batteryGridState == BATTERY_GRID_STATE_VGRID_LOW)) {
+        return 0;
+    }
+
+    return _dataCurrent.get<DataPointLabel::MaxAcPower>().value_or(0);
+}
+
+float Provider::convertCurrentToPower(float current) const
+{
+    auto efficiency = _dataCurrent.get<DataPointLabel::Efficiency>().value_or(90) / 100.0f;
+    efficiency = efficiency > 0.5f ? efficiency : 0.9f;
+    return current * _dataCurrent.get<DataPointLabel::DcVoltage>().value_or(0) / efficiency;
 }
 
 void Provider::sendControlCommandRequest()
