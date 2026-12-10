@@ -1041,6 +1041,9 @@ bool PowerLimiterClass::areDevicesReadyAfterStartup() {
 
 void PowerLimiterClass::serializeRT(JsonObject root) const
 {
+    // Skip serialization if we do not govern a battery powered inverter
+    if (!usesBatteryPoweredInverter()) { return; }
+
     // Note: Up to now the PowerLimiterClass does not use a mutex
     // As long as we read and write during startup or from the main task, we are fine.
     JsonObject obj = root[getIdRT()].to<JsonObject>();

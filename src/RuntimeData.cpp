@@ -24,6 +24,7 @@
  * 2026.05.06 - 1.2 - added InterfaceProviderRT interface and provider registration and unregistration methods
  *                    improved read() method to read data of all or of specific providers
  *                    improved writeAll() method to keep data of providers that are currently not active or not registered
+ * 2026.12.10 - 1.3 - skip write if no new or updated provider data is available.
  */
 
 #include <Utils.h>
@@ -57,13 +58,13 @@ void RuntimeProvider::init(Scheduler& scheduler)
     scheduler.addTask(_loopTask);
     _loopTask.setCallback(std::bind(&RuntimeProvider::loop, this));
     _loopTask.setIterations(TASK_FOREVER);
-    _loopTask.setInterval(15 * 1000); // every 15 seconds
+    _loopTask.setInterval(5 * TASK_SECOND); // every 5 seconds
     _loopTask.enable();
 }
 
 
 /*
- * The runtime data loop is called every 15 seconds and checks if a write or read operation is requested
+ * The runtime data loop is called every 5 seconds and checks if a write or read operation is requested
  */
 void RuntimeProvider::loop(void)
 {
@@ -164,8 +165,27 @@ bool RuntimeProvider::writeAll(uint16_t const freezeMinutes)
         }
     } // mutex is automatically released when lock goes out of this scope
 
-    // prepare the JSON document and store the runtime data is done outside the
-    // mutex protection to minimize the time the mutex is locked.
+    // Serialize providers data into a empty JSON document.
+    JsonDocument providerDoc;
+    JsonObject providerData = providerDoc.to<JsonObject>();
+    {
+        std::lock_guard<std::mutex> lock(_mutexInterface);
+
+        for (auto& [id, provider] : _providers) {
+            provider->serializeRT(providerData);
+        }
+    } // mutex is automatically released when lock goes out of this scope
+
+    if (!Utils::checkJsonAlloc(providerDoc, __FUNCTION__, __LINE__)) {
+        return cleanExit(false, "JSON alloc fault, skipping write");
+    }
+
+    // Skip write if no provider data is available.
+    if (providerDoc.size() == 0) {
+        return cleanExit(true, "No provider data, skipping write");
+    }
+
+    // Prepare the final JSON document outside the mutex protection to minimize lock time.
     JsonDocument doc;
 
     // read the existing runtime data to keep the data of providers that are currently not active or
@@ -190,14 +210,11 @@ bool RuntimeProvider::writeAll(uint16_t const freezeMinutes)
     info[SAVE_COUNT] = nextCount;
     info[SAVE_EPOCH] = nextEpoch;
 
-    { // mutex is automatically released when lock goes out of this scope
-        std::lock_guard<std::mutex> lock(_mutexInterface);
-
-        // providers replace their runtime data only when their state is available
-        for (auto& [id, provider] : _providers) {
-            provider->serializeRT(doc.as<JsonObject>());
-        }
-    } // mutex is automatically released when lock goes out of this scope
+    // Replace data for providers that serialized successfully; keep data for all others.
+    JsonObject runtimeData = doc.as<JsonObject>();
+    for (JsonPair pair : providerDoc.as<JsonObject>()) {
+        runtimeData[pair.key()] = pair.value();
+    }
 
     if (!Utils::checkJsonAlloc(doc, __FUNCTION__, __LINE__)) {
         return cleanExit(false, "JSON alloc fault, skipping write");
@@ -247,12 +264,16 @@ bool RuntimeProvider::read(bool const readOnStartup)
     // Note: We do not exit on read or allocation errors.
     // Every provider can decide by itself whether to use default configuration values in that case
     bool readOk = LittleFS.exists(RUNTIME_FILENAME);
-    File fRuntime = LittleFS.open(RUNTIME_FILENAME, "r", false);
-    if (fRuntime) {
-        Utils::skipBom(fRuntime);
-        DeserializationError error = deserializeJson(doc, fRuntime);
-        fRuntime.close();
-        if (error || !Utils::checkJsonAlloc(doc, __FUNCTION__, __LINE__)) {
+    if (readOk) {
+        File fRuntime = LittleFS.open(RUNTIME_FILENAME, "r", false);
+        if (fRuntime) {
+            Utils::skipBom(fRuntime);
+            DeserializationError error = deserializeJson(doc, fRuntime);
+            fRuntime.close();
+            if (error || !Utils::checkJsonAlloc(doc, __FUNCTION__, __LINE__)) {
+                readOk = false;
+            }
+        } else {
             readOk = false;
         }
     }
