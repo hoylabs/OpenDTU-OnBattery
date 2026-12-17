@@ -31,10 +31,12 @@ class ChargeCurrentDistributor {
     // Distribute chargeLimit across controllers.
     // chargeLimit   — total charge current limit in A (must not be FLT_MAX)
     // chargeCurrent — actual charge current drawn by the battery (from BMS) in A;
-    //                 used to estimate inverter load and adjust the effective limit
+    //                 used to estimate inverter load and adjust the effective limit.
+    //                 nullopt if the battery current is unknown or stale: then no
+    //                 inverter load is assumed and the controllers share chargeLimit
     // controllers   — per-controller input data; order matches the returned vector
     // returns         per-controller charge current limits in A, same order as controllers
-    static std::vector<float> distribute(float chargeLimit, float chargeCurrent,
+    static std::vector<float> distribute(float chargeLimit, std::optional<float> chargeCurrent,
                                          std::vector<ControllerData> const& controllers);
 };
 

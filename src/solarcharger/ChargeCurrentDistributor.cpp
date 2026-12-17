@@ -6,7 +6,7 @@
 
 namespace SolarChargers {
 
-std::vector<float> ChargeCurrentDistributor::distribute(float chargeLimit, float chargeCurrent,
+std::vector<float> ChargeCurrentDistributor::distribute(float chargeLimit, std::optional<float> chargeCurrent,
                                                         std::vector<ControllerData> const& controllers)
 {
     size_t const N = controllers.size();
@@ -25,10 +25,15 @@ std::vector<float> ChargeCurrentDistributor::distribute(float chargeLimit, float
     // battery charge current reported by the BMS. since inverter current is not
     // stored in the battery it does not consume battery capacity, so we add it
     // back to the effective budget we can distribute across the controllers.
+    // without a known battery current the inverter load cannot be estimated:
+    // counting all MPPT output as inverter load would raise the limit by the
+    // MPPT current on every cycle, so no correction is applied then.
     float adjustedLimit = chargeLimit;
-    float const inverterCurrent = overallChargeCurrent - chargeCurrent;
-    if (inverterCurrent > 0.0f) {
-        adjustedLimit += inverterCurrent;
+    if (chargeCurrent.has_value()) {
+        float const inverterCurrent = overallChargeCurrent - *chargeCurrent;
+        if (inverterCurrent > 0.0f) {
+            adjustedLimit += inverterCurrent;
+        }
     }
 
     // near-capacity shortcut (inspired by Victron's dbus-systemcalc-py / DVCC):

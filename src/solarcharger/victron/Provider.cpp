@@ -82,17 +82,19 @@ void Provider::loop()
     auto const limitActive = (chargeLimit != FLT_MAX);
 
     std::shared_ptr<::Batteries::Stats const> batteryStats;
-    auto chargeCurrent = 0.0f;
+    std::optional<float> oChargeCurrent;
 
     if (batteryEnabled) {
         batteryStats = Battery.getStats();
-        chargeCurrent = batteryStats->getChargeCurrent();
+        if (batteryStats->isCurrentValid() && batteryStats->getChargeCurrentAgeSeconds() < 60) {
+            oChargeCurrent = batteryStats->getChargeCurrent();
+        }
     }
 
     std::lock_guard<std::mutex> lock(_mutex);
 
     if (limitActive) {
-        applyChargeCurrentLimit(chargeLimit, chargeCurrent);
+        applyChargeCurrentLimit(chargeLimit, oChargeCurrent);
     } else if (_chargeLimitActive) {
         // transition: release any previously set limit in the MPPTs (once)
         for (auto const& upController : _controllers) {
@@ -121,7 +123,7 @@ void Provider::loop()
     }
 }
 
-void Provider::applyChargeCurrentLimit(float chargeLimit, float chargeCurrent)
+void Provider::applyChargeCurrentLimit(float chargeLimit, std::optional<float> chargeCurrent)
 {
     std::vector<ChargeCurrentDistributor::ControllerData> data;
     data.reserve(_controllers.size());
