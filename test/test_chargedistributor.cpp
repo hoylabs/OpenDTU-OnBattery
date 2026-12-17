@@ -446,6 +446,42 @@ void testNearCapacityViaInverterCorrectionDoesNotFireShortcut()
     std::cout << "  PASSED" << std::endl;
 }
 
+// without a known battery current (no BMS reading, or a stale one) the
+// inverter load cannot be estimated, so no inverter current is added.
+void testUnknownBatteryCurrentNoInverterCorrection()
+{
+    std::cout << "Testing: unknown battery current → no inverter current correction" << std::endl;
+
+    auto limits = CCD::distribute(10.0f, std::nullopt, { { 8.0f, std::nullopt } });
+
+    assert(limits.size() == 1);
+    assert(near(limits[0], 10.0f));
+
+    std::cout << "  PASSED" << std::endl;
+}
+
+// the MPPT output follows its limit when there is enough sun. if an unknown
+// battery current were taken as 0 A, all MPPT output would count as inverter
+// load and the limit would grow by the MPPT current every cycle, up to the
+// hardware maximum.
+void testUnknownBatteryCurrentLimitDoesNotClimb()
+{
+    std::cout << "Testing: unknown battery current → limit does not climb cycle by cycle" << std::endl;
+
+    float mpptCurrent = 0.0f;
+    std::optional<float> previousLimit;
+    for (int cycle = 0; cycle < 20; ++cycle) {
+        auto limits = CCD::distribute(10.0f, std::nullopt,
+                                      { { mpptCurrent, std::make_optional(70.0f), previousLimit } });
+        assert(limits.size() == 1);
+        assert(limits[0] <= 10.0f + eps);
+        previousLimit = limits[0];
+        mpptCurrent = limits[0];
+    }
+
+    std::cout << "  PASSED" << std::endl;
+}
+
 // ---------------------------------------------------------------------------
 
 int main()
@@ -478,6 +514,9 @@ int main()
     testSpilloverForwardedPastCappedController();
 
     testNearCapacityViaInverterCorrectionDoesNotFireShortcut();
+
+    testUnknownBatteryCurrentNoInverterCorrection();
+    testUnknownBatteryCurrentLimitDoesNotClimb();
 
     std::cout << "All tests passed." << std::endl;
     return 0;

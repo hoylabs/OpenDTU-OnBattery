@@ -3,6 +3,7 @@
 
 #include <mutex>
 #include <memory>
+#include <optional>
 #include <TaskSchedulerDeclarations.h>
 #include <solarcharger/Provider.h>
 #include <solarcharger/victron/Stats.h>
@@ -34,7 +35,7 @@ private:
     bool _chargeLimitActive = true;
 
     bool initController(gpio_num_t rx, gpio_num_t tx, uint8_t instance);
-    void applyChargeCurrentLimit(float chargeLimit, float chargeCurrent);
+    void applyChargeCurrentLimit(float chargeLimit, std::optional<float> chargeCurrent);
 };
 
 } // namespace SolarChargers::Victron

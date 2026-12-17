@@ -27,6 +27,12 @@ public:
     uint32_t getVoltageAgeSeconds() const { return (millis() - _lastUpdateVoltage) / 1000; }
 
     float getChargeCurrent() const { return _current; };
+    uint32_t getChargeCurrentAgeSeconds() const {
+        // read the timestamp before millis(): the provider may update it in
+        // between, and a timestamp newer than "now" underflows the age.
+        uint32_t lastUpdate = _lastUpdateCurrent;
+        return (millis() - lastUpdate) / 1000;
+    }
     uint8_t getChargeCurrentPrecision() const { return _currentPrecision; }
 
     float getDischargeCurrentLimit() const { return _dischargeCurrentLimit; };
