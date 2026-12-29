@@ -171,16 +171,19 @@ void Stats::updateFrom(JbdBms::DataPointContainer const& dp)
     _dataPoints.updateFrom(dp);
 
     auto oCellVoltages = _dataPoints.get<Label::CellsMilliVolt>();
-    if (oCellVoltages.has_value()) {
+    if (oCellVoltages.has_value() && !oCellVoltages->empty()) {
+        uint32_t sumMilliVolt = 0;
         for (auto iter = oCellVoltages->cbegin(); iter != oCellVoltages->cend(); ++iter) {
+            sumMilliVolt += iter->second;
             if (iter == oCellVoltages->cbegin()) {
-                _cellMinMilliVolt = _cellAvgMilliVolt = _cellMaxMilliVolt = iter->second;
+                _cellMinMilliVolt = _cellMaxMilliVolt = iter->second;
                 continue;
             }
             _cellMinMilliVolt = std::min(_cellMinMilliVolt, iter->second);
-            _cellAvgMilliVolt = (_cellAvgMilliVolt + iter->second) / 2;
             _cellMaxMilliVolt = std::max(_cellMaxMilliVolt, iter->second);
         }
+        size_t cells = oCellVoltages->size();
+        _cellAvgMilliVolt = (sumMilliVolt + cells / 2) / cells;
         _cellVoltageTimestamp = millis();
     }
 
