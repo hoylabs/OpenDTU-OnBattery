@@ -23,6 +23,9 @@ SerialCommand::SerialCommand(SerialCommand::Command cmd)
 using Label = JkBms::DataPointLabel;
 template<Label L> using Traits = DataPointLabelTraits<L>;
 
+// the protocol describes temperatures from -40 to 100 degrees
+static bool isPlausibleTemperature(int16_t celsius) { return celsius >= -40 && celsius <= 100; }
+
 SerialResponse::SerialResponse(tData&& raw, uint8_t protocolVersion)
     : SerialMessage(std::move(raw))
 {
@@ -44,7 +47,7 @@ SerialResponse::SerialResponse(tData&& raw, uint8_t protocolVersion)
             {
                 uint8_t cellAmount = *(pos++) / 3;
                 std::map<uint8_t, uint16_t> voltages;
-                for (size_t cellCounter = 0; cellCounter < cellAmount; ++cellCounter) {
+                for (size_t cellCounter = 0; cellCounter < cellAmount && std::distance(pos, end) >= 3; ++cellCounter) {
                     uint8_t idx = *(pos++);
                     auto cellMilliVolt = get<uint16_t>(pos);
                     voltages[idx] = cellMilliVolt;
@@ -53,14 +56,23 @@ SerialResponse::SerialResponse(tData&& raw, uint8_t protocolVersion)
                 break;
             }
             case 0x80:
-                _dp.add<Label::BmsTempCelsius>(getTemperature(pos));
+            {
+                auto temperature = getTemperature(pos);
+                if (isPlausibleTemperature(temperature)) { _dp.add<Label::BmsTempCelsius>(temperature); }
                 break;
+            }
             case 0x81:
-                _dp.add<Label::BatteryTempOneCelsius>(getTemperature(pos));
+            {
+                auto temperature = getTemperature(pos);
+                if (isPlausibleTemperature(temperature)) { _dp.add<Label::BatteryTempOneCelsius>(temperature); }
                 break;
+            }
             case 0x82:
-                _dp.add<Label::BatteryTempTwoCelsius>(getTemperature(pos));
+            {
+                auto temperature = getTemperature(pos);
+                if (isPlausibleTemperature(temperature)) { _dp.add<Label::BatteryTempTwoCelsius>(temperature); }
                 break;
+            }
             case 0x83:
                 _dp.add<Label::BatteryVoltageMilliVolt>(static_cast<uint32_t>(get<uint16_t>(pos)) * 10);
                 break;
@@ -331,6 +343,14 @@ void SerialMessage::updateChecksum()
 }
 
 bool SerialMessage::isValid() const {
+    // header (11 bytes) and trailer (9 bytes) without any variable field.
+    // shorter frames would make the checks below and getVariableFieldLength()
+    // read outside the buffer.
+    if (_raw.size() < 20) {
+        DTU_LOGE("frame too short: %zu bytes", _raw.size());
+        return false;
+    }
+
     uint16_t const actualStartMarker = get<uint16_t>(_raw.cbegin());
     if (actualStartMarker != startMarker) {
         DTU_LOGE("invalid start marker %04x, expected 0x%04x",
