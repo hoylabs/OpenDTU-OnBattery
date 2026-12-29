@@ -8,3 +8,4 @@ webapp_dist/
 /.idea
 /test/test_overscaling
 /test/test_chargedistributor
+/test/test_jkbms_serialmessage
